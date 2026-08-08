@@ -144,6 +144,22 @@ google:
       body_text: You can now test Gmail flows locally.
       label_ids: [INBOX, UNREAD, CATEGORY_UPDATES]
       date: "2025-01-04T10:00:00.000Z"
+    - id: msg_access_review
+      user_email: testuser@gmail.com
+      from: "compliance@example.com"
+      to: testuser@gmail.com
+      subject: Q2 access review
+      body_text: The current access matrix is attached.
+      label_ids: [INBOX]
+      attachments:
+        # `content` is inline text, encoded for you; `data` takes a
+        # pre-encoded base64 payload. Declaring `raw` as well is an error,
+        # since a raw MIME body carries its own parts.
+        - filename: access.csv
+          mime_type: text/csv
+          content: |
+            user,role,approved
+            dana,engineer,no
   calendars:
     - id: primary
       user_email: testuser@gmail.com

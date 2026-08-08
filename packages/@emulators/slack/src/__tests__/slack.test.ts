@@ -404,6 +404,30 @@ describe("Slack plugin - chat.postMessage", () => {
     expect(body.ok).toBe(false);
     expect(body.error).toBe("invalid_blocks");
   });
+
+  it("posts a me_message through chat.meMessage with the runtime defaults", async () => {
+    const { app, store } = createTestApp();
+    const ss = getSlackStore(store);
+    const ch = ss.channels.all()[0];
+
+    const res = await app.request(`${base}/api/chat.meMessage`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ channel: ch.channel_id, text: "/me waves" }),
+    });
+    expect(res.status).toBe(200);
+
+    const stored = ss.messages.all()[0];
+    expect(stored).toMatchObject({
+      channel_id: ch.channel_id,
+      text: "/me waves",
+      type: "message",
+      subtype: "me_message",
+      reply_count: 0,
+      reply_users: [],
+      reactions: [],
+    });
+  });
 });
 
 describe("Slack plugin - chat.update", () => {
@@ -4831,5 +4855,529 @@ describe("Slack plugin - Message Inspector", () => {
     expect(eventsHtml).toContain("message");
     expect(eventsHtml).toContain("500");
     expect(eventsHtml).toContain("Last Errors");
+  });
+});
+
+describe("Slack plugin - seedFromConfig message history", () => {
+  const seedWorkspace = (messages: NonNullable<Parameters<typeof seedFromConfig>[2]["messages"]>) => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }, { name: "bob" }],
+      channels: [{ name: "engineering" }, { name: "sales" }],
+      messages,
+    });
+    return getSlackStore(store);
+  };
+
+  it("seeds messages into channels resolved by name, attributed to the named user", () => {
+    const ss = seedWorkspace([
+      { channel: "engineering", user: "alice", text: "shipping the SSO work today" },
+      { channel: "sales", user: "bob", text: "BigCo renewal is at risk" },
+    ]);
+
+    const engineering = ss.channels.findOneBy("name", "engineering")!;
+    const alice = ss.users.findOneBy("name", "alice")!;
+    const seeded = ss.messages.all().filter((m) => m.channel_id === engineering.channel_id);
+
+    expect(seeded).toHaveLength(1);
+    expect(seeded[0].text).toBe("shipping the SSO work today");
+    expect(seeded[0].user).toBe(alice.user_id);
+    expect(seeded[0].type).toBe("message");
+    // Defaults must match what chat.postMessage produces.
+    expect(seeded[0].reply_count).toBe(0);
+    expect(seeded[0].reply_users).toEqual([]);
+    expect(seeded[0].reactions).toEqual([]);
+  });
+
+  it("accepts raw channel and user ids as well as names", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, { users: [{ name: "alice" }], channels: [{ name: "engineering" }] });
+
+    const ss = getSlackStore(store);
+    const channelId = ss.channels.findOneBy("name", "engineering")!.channel_id;
+    const userId = ss.users.findOneBy("name", "alice")!.user_id;
+
+    seedFromConfig(store, base, {
+      messages: [{ channel: channelId, user: userId, text: "by id" }],
+    });
+
+    const seeded = ss.messages.all().find((m) => m.text === "by id")!;
+    expect(seeded.channel_id).toBe(channelId);
+    expect(seeded.user).toBe(userId);
+  });
+
+  it("derives deterministic timestamps so a seeded workspace is reproducible", () => {
+    const first = seedWorkspace([
+      { channel: "engineering", text: "a" },
+      { channel: "engineering", text: "b" },
+    ]);
+    const second = seedWorkspace([
+      { channel: "engineering", text: "a" },
+      { channel: "engineering", text: "b" },
+    ]);
+
+    const tsOf = (ss: ReturnType<typeof getSlackStore>) =>
+      ss.messages
+        .all()
+        .map((m) => m.ts)
+        .sort();
+
+    expect(tsOf(first)).toEqual(tsOf(second));
+    // Seeded history sorts before anything the runtime clock produces.
+    for (const ts of tsOf(first)) {
+      expect(Number(ts)).toBeLessThan(Math.floor(Date.now() / 1000));
+    }
+  });
+
+  it("honours an explicit ts", () => {
+    const ss = seedWorkspace([{ channel: "engineering", text: "pinned in time", ts: "1710000000.000100" }]);
+    expect(ss.messages.all()[0].ts).toBe("1710000000.000100");
+  });
+
+  it("recomputes thread parents so seeded threads match runtime-built ones", () => {
+    const ss = seedWorkspace([
+      { channel: "engineering", user: "alice", text: "parent", ts: "1710000000.000001" },
+      {
+        channel: "engineering",
+        user: "bob",
+        text: "reply one",
+        thread_ts: "1710000000.000001",
+        ts: "1710000000.000002",
+      },
+      {
+        channel: "engineering",
+        user: "bob",
+        text: "reply two",
+        thread_ts: "1710000000.000001",
+        ts: "1710000000.000003",
+      },
+    ]);
+
+    const bob = ss.users.findOneBy("name", "bob")!;
+    const parent = ss.messages.all().find((m) => m.ts === "1710000000.000001")!;
+    expect(parent.reply_count).toBe(2);
+    // Deduplicated — two replies from the same person is still one reply_user.
+    expect(parent.reply_users).toEqual([bob.user_id]);
+  });
+
+  it("resolves a reply declared before its parent", () => {
+    const ss = seedWorkspace([
+      {
+        channel: "engineering",
+        user: "bob",
+        text: "reply first",
+        thread_ts: "1710000000.000001",
+        ts: "1710000000.000002",
+      },
+      { channel: "engineering", user: "alice", text: "parent second", ts: "1710000000.000001" },
+    ]);
+
+    const parent = ss.messages.all().find((m) => m.ts === "1710000000.000001")!;
+    expect(parent.reply_count).toBe(1);
+  });
+
+  it("seeds reactions, resolving users by name and defaulting count to the number of users", () => {
+    const ss = seedWorkspace([
+      {
+        channel: "engineering",
+        text: "ship it",
+        reactions: [
+          { name: "rocket", users: ["alice", "bob"] },
+          { name: "eyes", count: 5 },
+        ],
+      },
+    ]);
+
+    const alice = ss.users.findOneBy("name", "alice")!;
+    const bob = ss.users.findOneBy("name", "bob")!;
+    const msg = ss.messages.all()[0];
+    expect(msg.reactions).toEqual([
+      { name: "rocket", users: [alice.user_id, bob.user_id], count: 2 },
+      { name: "eyes", users: [], count: 5 },
+    ]);
+  });
+
+  it("throws on a reaction referencing an unknown user", () => {
+    expect(() =>
+      seedWorkspace([{ channel: "engineering", text: "x", reactions: [{ name: "rocket", users: ["ghost"] }] }]),
+    ).toThrow(/reaction\[0\] references unknown user "ghost"/);
+  });
+
+  it("throws on a reaction with neither users nor count", () => {
+    expect(() => seedWorkspace([{ channel: "engineering", text: "x", reactions: [{ name: "rocket" }] }])).toThrow(
+      /reaction "rocket" has no users and no count/,
+    );
+  });
+
+  it("throws on a reaction without a name, like reactions.add", () => {
+    expect(() =>
+      seedWorkspace([{ channel: "engineering", text: "x", reactions: [{ name: "", users: ["alice"] }] }]),
+    ).toThrow(/reaction\[0\] has no name/);
+  });
+
+  it("attributes messages without a user to the first seeded user", () => {
+    const ss = seedWorkspace([{ channel: "engineering", text: "from the fallback" }]);
+    const alice = ss.users.findOneBy("name", "alice")!;
+    expect(ss.messages.all()[0].user).toBe(alice.user_id);
+  });
+
+  it("throws when a message has no user and no users are seeded", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    expect(() =>
+      seedFromConfig(store, base, {
+        channels: [{ name: "engineering" }],
+        messages: [{ channel: "engineering", text: "anonymous" }],
+      }),
+    ).toThrow(/no `user` and no users are seeded/);
+  });
+
+  it("throws on a message with no text, blocks, or attachments", () => {
+    expect(() => seedWorkspace([{ channel: "engineering" }])).toThrow(/has no text, blocks, or attachments/);
+  });
+
+  it("throws on a malformed ts", () => {
+    expect(() => seedWorkspace([{ channel: "engineering", text: "bad time", ts: "yesterday" }])).toThrow(
+      /malformed ts/,
+    );
+  });
+
+  it("is idempotent across re-seeds", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    const config = {
+      users: [{ name: "alice" }],
+      channels: [{ name: "engineering" }],
+      messages: [{ channel: "engineering", user: "alice", text: "once" }],
+    };
+    seedFromConfig(store, base, config);
+    seedFromConfig(store, base, config);
+
+    const ss = getSlackStore(store);
+    expect(ss.messages.all()).toHaveLength(1);
+  });
+
+  it("throws when a thread reply's parent is not seeded", () => {
+    expect(() =>
+      seedWorkspace([
+        {
+          channel: "engineering",
+          user: "bob",
+          text: "orphaned reply",
+          thread_ts: "1710000000.000099",
+          ts: "1710000000.000100",
+        },
+      ]),
+    ).toThrow(/no message in the store carries that ts/);
+  });
+
+  it("serves seeded history through conversations.history and conversations.replies", async () => {
+    const { app, store } = createTestApp();
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }, { name: "bob" }],
+      channels: [{ name: "engineering" }],
+      messages: [
+        { channel: "engineering", user: "alice", text: "parent", ts: "1710000000.000001" },
+        {
+          channel: "engineering",
+          user: "bob",
+          text: "threaded reply",
+          thread_ts: "1710000000.000001",
+          ts: "1710000000.000002",
+        },
+        { channel: "engineering", user: "bob", text: "later standalone", ts: "1710000000.000003" },
+      ],
+    });
+    const ch = getSlackStore(store).channels.findOneBy("name", "engineering")!;
+
+    const historyRes = await app.request(`${base}/api/conversations.history`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ channel: ch.channel_id }),
+    });
+    const history = (await historyRes.json()) as { messages: Array<{ ts: string; reply_count: number }> };
+    // Newest-first, with the threaded reply excluded from top-level history —
+    // exactly the runtime semantics.
+    expect(history.messages.map((m) => m.ts)).toEqual(["1710000000.000003", "1710000000.000001"]);
+    expect(history.messages[1].reply_count).toBe(1);
+
+    const repliesRes = await app.request(`${base}/api/conversations.replies`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ channel: ch.channel_id, ts: "1710000000.000001" }),
+    });
+    const replies = (await repliesRes.json()) as { messages: Array<{ ts: string }> };
+    expect(replies.messages.map((m) => m.ts)).toEqual(["1710000000.000001", "1710000000.000002"]);
+  });
+
+  it("throws on a token referencing an unknown user rather than minting a phantom", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    expect(() =>
+      seedFromConfig(store, base, {
+        tokens: [{ token: "xoxb-bad-token", user: "nobody-xyz" }],
+      }),
+    ).toThrow(/tokens\[0\] references unknown user "nobody-xyz"/);
+  });
+
+  it("defaults a token without a user to the first seeded user", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }],
+      tokens: [{ token: "xoxb-default-user" }],
+    });
+    const ss = getSlackStore(store);
+    const alice = ss.users.findOneBy("name", "alice")!;
+    expect(ss.tokens.findOneBy("token", "xoxb-default-user")!.user_id).toBe(alice.user_id);
+  });
+
+  it("seeds a token-only workspace, attributing to the built-in admin", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, { tokens: [{ token: "xoxb-token-only" }] });
+    expect(getSlackStore(store).tokens.findOneBy("token", "xoxb-token-only")!.user_id).toBe("U000000001");
+  });
+
+  it("appends newly added messages on re-seed without duplicating existing ones", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }],
+      channels: [{ name: "engineering" }],
+      messages: [
+        { channel: "engineering", user: "alice", text: "a" },
+        { channel: "engineering", user: "alice", text: "b" },
+      ],
+    });
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }],
+      channels: [{ name: "engineering" }],
+      messages: [
+        { channel: "engineering", user: "alice", text: "a" },
+        { channel: "engineering", user: "alice", text: "b" },
+        { channel: "engineering", user: "alice", text: "c" },
+      ],
+    });
+
+    const ss = getSlackStore(store);
+    const texts = ss.messages
+      .all()
+      .map((m) => m.text)
+      .sort();
+    expect(texts).toEqual(["a", "b", "c"]);
+  });
+
+  it("throws when a re-seed would shift a synthetic ts onto a different message", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }, { name: "bob" }],
+      channels: [{ name: "engineering" }],
+      messages: [
+        { channel: "engineering", user: "alice", text: "a" },
+        { channel: "engineering", user: "alice", text: "b" },
+      ],
+    });
+    expect(() =>
+      seedFromConfig(store, base, {
+        users: [{ name: "alice" }, { name: "bob" }],
+        channels: [{ name: "engineering" }],
+        messages: [
+          { channel: "engineering", user: "alice", text: "a" },
+          { channel: "engineering", user: "bob", text: "inserted" },
+          { channel: "engineering", user: "alice", text: "b" },
+        ],
+      }),
+    ).toThrow(/collides on ts/);
+  });
+
+  it("throws when the same ts is reused for a different message in one config", () => {
+    expect(() =>
+      seedWorkspace([
+        { channel: "engineering", text: "one", ts: "1710000000.000001" },
+        { channel: "engineering", text: "two", ts: "1710000000.000001" },
+      ]),
+    ).toThrow(/collides on ts "1710000000.000001"/);
+  });
+
+  it("throws when a re-seed changes reactions on a message with the same ts", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    const config = {
+      users: [{ name: "alice" }],
+      channels: [{ name: "engineering" }],
+      messages: [{ channel: "engineering", user: "alice", text: "x", ts: "1710000000.000001" }],
+    };
+    seedFromConfig(store, base, config);
+    expect(() =>
+      seedFromConfig(store, base, {
+        ...config,
+        messages: [
+          {
+            channel: "engineering",
+            user: "alice",
+            text: "x",
+            ts: "1710000000.000001",
+            reactions: [{ name: "rocket", users: ["alice"] }],
+          },
+        ],
+      }),
+    ).toThrow(/collides on ts/);
+  });
+
+  it("re-seeding after runtime-created orphaned threads does not blame the config", async () => {
+    const { app, store } = createTestApp();
+    const ss = getSlackStore(store);
+    const ch = ss.channels.all()[0];
+
+    // Runtime path: a reply to a nonexistent parent is accepted (parent update
+    // is guarded by `if (parent)`), leaving a legitimate dangling thread_ts.
+    await app.request(`${base}/api/chat.postMessage`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ channel: ch.channel_id, text: "orphaned runtime reply", thread_ts: "1710000000.000099" }),
+    });
+
+    // A later seed — even an empty one — must not throw on that runtime state.
+    expect(() => seedFromConfig(store, base, { messages: [] })).not.toThrow();
+    seedFromConfig(store, base, {
+      messages: [{ channel: ch.channel_id, user: "U000000001", text: "seeded after runtime", ts: "1710000000.000100" }],
+    });
+    expect(ss.messages.all().some((m) => m.text === "seeded after runtime")).toBe(true);
+  });
+
+  it("rejects a non-numeric reaction count", () => {
+    expect(() =>
+      seedWorkspace([
+        { channel: "engineering", text: "x", reactions: [{ name: "rocket", count: "5" as unknown as number }] },
+      ]),
+    ).toThrow(/non-numeric count/);
+  });
+
+  it("stores seeded blocks, attachments, metadata and subtype verbatim", () => {
+    const blocks = [{ type: "section", text: { type: "plain_text", text: "seeded blocks" } }];
+    const attachments = [{ color: "#36a64f", text: "seeded attachment" }];
+    const metadata = { event_type: "seed", event_payload: { source: "config" } };
+    const ss = seedWorkspace([
+      {
+        channel: "engineering",
+        user: "alice",
+        text: "rich",
+        subtype: "bot_message",
+        blocks,
+        attachments,
+        metadata,
+      },
+    ]);
+
+    const stored = ss.messages.all()[0];
+    expect(stored).toMatchObject({
+      text: "rich",
+      subtype: "bot_message",
+      blocks,
+      attachments,
+      metadata,
+    });
+  });
+
+  it("accepts a blocks-only message with no text", () => {
+    const ss = seedWorkspace([
+      { channel: "engineering", user: "alice", blocks: [{ type: "section", text: { type: "plain_text", text: "x" } }] },
+    ]);
+    expect(ss.messages.all()[0].text).toBe("");
+  });
+
+  it("throws on a malformed thread_ts", () => {
+    expect(() =>
+      seedWorkspace([
+        {
+          channel: "engineering",
+          user: "alice",
+          text: "x",
+          ts: "1710000000.000001",
+          thread_ts: "not-a-ts",
+        },
+      ]),
+    ).toThrow(/malformed ts/);
+  });
+
+  it("seeds an explicit reaction count even when users are present", () => {
+    const ss = seedWorkspace([
+      { channel: "engineering", text: "x", reactions: [{ name: "rocket", users: ["alice"], count: 7 }] },
+    ]);
+    expect(ss.messages.all()[0].reactions).toEqual([{ name: "rocket", users: [expect.any(String)], count: 7 }]);
+  });
+
+  it("dedupes reaction users and rejects duplicate reaction names", () => {
+    const ss = seedWorkspace([
+      {
+        channel: "engineering",
+        text: "x",
+        reactions: [{ name: "rocket", users: ["alice", "alice"] }],
+      },
+    ]);
+    expect(ss.messages.all()[0].reactions).toEqual([{ name: "rocket", users: [expect.any(String)], count: 1 }]);
+
+    expect(() =>
+      seedWorkspace([
+        {
+          channel: "engineering",
+          text: "x",
+          reactions: [
+            { name: "rocket", users: ["alice"] },
+            { name: "rocket", users: ["bob"] },
+          ],
+        },
+      ]),
+    ).toThrow(/declares reaction "rocket" twice/);
+  });
+
+  it("rejects a reaction count smaller than its user list", () => {
+    expect(() =>
+      seedWorkspace([
+        { channel: "engineering", text: "x", reactions: [{ name: "rocket", users: ["alice", "bob"], count: 1 }] },
+      ]),
+    ).toThrow(/count cannot be smaller than the user list/);
+  });
+
+  it("throws on an unknown channel rather than silently dropping the message", () => {
+    expect(() => seedWorkspace([{ channel: "nope", text: "lost" }])).toThrow(/unknown channel "nope"/);
+  });
+
+  it("throws on an unknown user rather than misattributing the message", () => {
+    expect(() => seedWorkspace([{ channel: "engineering", user: "ghost", text: "x" }])).toThrow(/unknown user "ghost"/);
   });
 });

@@ -4,40 +4,22 @@ import { ApiError, parseJsonBody, parsePagination, setLinkHeader } from "@emulat
 import { getGitHubStore } from "../store.js";
 import { assertIssueWrite, assertRepoRead, notFoundResponse, ownerLoginOf } from "../route-helpers.js";
 import type { GitHubStore } from "../store.js";
-import type { GitHubIssue, GitHubIssueEvent, GitHubLabel, GitHubRepo, GitHubUser } from "../entities.js";
+import type { GitHubIssue, GitHubIssueEvent, GitHubRepo, GitHubUser } from "../entities.js";
 import {
+  adjustRepoOpenIssues,
   formatIssue,
   formatRepo,
   formatUser,
-  generateNodeId,
   getNextIssueNumber,
+  getOrCreateLabel,
+  insertIssueEvent,
+  insertIssueRow,
   lookupRepo,
   timestamp,
 } from "../helpers.js";
 
 function findIssueForRepo(gh: GitHubStore, repoId: number, issueNumber: number): GitHubIssue | undefined {
   return gh.issues.findBy("repo_id", repoId).find((i) => i.number === issueNumber && !i.is_pull_request);
-}
-
-function adjustRepoOpenIssues(gh: GitHubStore, repoId: number, delta: number) {
-  const repo = gh.repos.get(repoId);
-  if (!repo) return;
-  gh.repos.update(repoId, { open_issues_count: Math.max(0, repo.open_issues_count + delta) });
-}
-
-function getOrCreateLabel(gh: GitHubStore, repo: GitHubRepo, name: string): GitHubLabel {
-  const existing = gh.labels.findBy("repo_id", repo.id).find((l) => l.name === name);
-  if (existing) return existing;
-  const label = gh.labels.insert({
-    node_id: "",
-    repo_id: repo.id,
-    name,
-    description: null,
-    color: "ededed",
-    default: false,
-  } as Omit<GitHubLabel, "id" | "created_at" | "updated_at">);
-  gh.labels.update(label.id, { node_id: generateNodeId("Label", label.id) });
-  return gh.labels.get(label.id)!;
 }
 
 function resolveLabelIds(gh: GitHubStore, repo: GitHubRepo, raw: unknown, createMissing: boolean): number[] {
@@ -72,34 +54,6 @@ function lookupUserByLogin(gh: GitHubStore, login: string): GitHubUser {
   const u = gh.users.findOneBy("login", login);
   if (!u) throw new ApiError(422, "Validation failed");
   return u;
-}
-
-function insertIssueEvent(
-  gh: GitHubStore,
-  repo: GitHubRepo,
-  issueNumber: number,
-  event: string,
-  actorId: number,
-  extra?: Partial<
-    Pick<GitHubIssueEvent, "commit_id" | "commit_url" | "label_name" | "assignee_id" | "milestone_title" | "rename">
-  >,
-): GitHubIssueEvent {
-  const row = gh.issueEvents.insert({
-    node_id: "",
-    repo_id: repo.id,
-    issue_number: issueNumber,
-    event,
-    actor_id: actorId,
-    commit_id: null,
-    commit_url: null,
-    label_name: null,
-    assignee_id: null,
-    milestone_title: null,
-    rename: null,
-    ...extra,
-  } as Omit<GitHubIssueEvent, "id" | "created_at" | "updated_at">);
-  gh.issueEvents.update(row.id, { node_id: generateNodeId("IssueEvent", row.id) });
-  return gh.issueEvents.get(row.id)!;
 }
 
 function formatIssueEventApi(
@@ -311,10 +265,8 @@ export function issuesRoutes({ app, store, webhooks, baseUrl }: RouteContext): v
       milestoneId = ms.id;
     }
 
-    const num = getNextIssueNumber(gh, repo.id);
-    const row = gh.issues.insert({
-      node_id: "",
-      number: num,
+    const issue = insertIssueRow(gh, {
+      number: getNextIssueNumber(gh, repo.id),
       repo_id: repo.id,
       title: title.trim(),
       body: issueBody,
@@ -330,9 +282,7 @@ export function issuesRoutes({ app, store, webhooks, baseUrl }: RouteContext): v
       closed_at: null,
       closed_by_id: null,
       is_pull_request: false,
-    } as Omit<GitHubIssue, "id" | "created_at" | "updated_at">);
-    gh.issues.update(row.id, { node_id: generateNodeId("Issue", row.id) });
-    const issue = gh.issues.get(row.id)!;
+    });
 
     adjustRepoOpenIssues(gh, repo.id, 1);
 

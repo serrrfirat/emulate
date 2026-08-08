@@ -34,6 +34,23 @@ export interface GoogleMessageInput {
   message_id?: string;
   references?: string | null;
   in_reply_to?: string | null;
+  /**
+   * Attachments to store alongside the message. Only consulted when `raw` is
+   * absent — a raw MIME body is authoritative, so its parsed parts win.
+   */
+  attachments?: GoogleAttachmentInput[];
+}
+
+export interface GoogleAttachmentInput {
+  filename: string;
+  mime_type?: string;
+  disposition?: string | null;
+  content_id?: string | null;
+  transfer_encoding?: string | null;
+  /** base64 or base64url payload; normalised to base64url on the way in. */
+  data: string;
+  /** Decoded byte length. Derived from `data` when omitted. */
+  size?: number;
 }
 
 export interface GoogleLabelInput {
@@ -521,7 +538,9 @@ export function createStoredMessage(
     body_html: merged.body_html,
   });
 
-  replaceMessageAttachments(gs, message, parsedRaw?.attachments ?? []);
+  // A raw MIME body is the message, so its parsed parts win; `input.attachments`
+  // is the declarative path for callers that never build MIME (seeding, fixtures).
+  replaceMessageAttachments(gs, message, parsedRaw?.attachments ?? normalizeAttachmentInputs(input.attachments));
   recordHistoryEvents(gs, message.user_email, historyId, [
     {
       change_type: "messageAdded",
@@ -1310,6 +1329,28 @@ function resolveThreadId(
   }
 
   return generateUid("thr");
+}
+
+/**
+ * Bring declared attachments to the same shape `parseRawMessage` produces, so a
+ * stored attachment is indistinguishable from one parsed out of a MIME body:
+ * base64url payload, decoded byte length, MIME-style defaults.
+ */
+function normalizeAttachmentInputs(inputs?: GoogleAttachmentInput[]): ParsedAttachment[] {
+  if (!inputs?.length) return [];
+
+  return inputs.map((input) => {
+    const bytes = decodeBase64Like(input.data);
+    return {
+      filename: input.filename,
+      mime_type: input.mime_type ?? "application/octet-stream",
+      disposition: input.disposition ?? "attachment",
+      content_id: input.content_id ?? null,
+      transfer_encoding: input.transfer_encoding ?? "base64",
+      data: bytes.toString("base64url"),
+      size: input.size ?? bytes.length,
+    };
+  });
 }
 
 function replaceMessageAttachments(gs: GoogleStore, message: GoogleMessage, attachments: ParsedAttachment[]): void {

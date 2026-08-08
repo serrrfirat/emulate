@@ -135,6 +135,9 @@ github:
       blog: https://github.blog
       twitter_username: github
       site_admin: false
+    - login: developer
+      name: A Developer
+      email: developer@example.com
   orgs:
     - login: my-org
       name: My Organization
@@ -181,6 +184,36 @@ github:
       run_id: 1001
       id: 3001
       name: test-results
+  teams:
+    # Org membership is seeded THROUGH teams: GET /orgs/:org/members derives its
+    # answer from team membership, so an org with no teams reports no members.
+    # `maintainer` surfaces as org role `admin`.
+    - org: my-org
+      name: Engineering
+      members:
+        - octocat
+        - login: developer
+          role: maintainer
+      repos: [org-repo]
+  collaborators:
+    # Repo-level access, separate from org membership.
+    - owner: my-org
+      repo: org-repo
+      login: octocat
+      permission: admin
+  issues:
+    # Numbers are allocated as the REST route does, and open_issues_count plus the
+    # `opened` timeline event are maintained, so these match filed issues.
+    - owner: my-org
+      repo: org-repo
+      title: SSO integration blocks the BigCo renewal
+      user: octocat
+      assignees: [developer]
+      labels: [p0, sso]
+    - owner: my-org
+      repo: org-repo
+      title: Dashboard redesign
+      state: closed
   oauth_apps:
     - client_id: Iv1.abc123
       client_secret: secret_abc123

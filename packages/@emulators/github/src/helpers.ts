@@ -4,6 +4,7 @@ import type {
   GitHubOrg,
   GitHubRepo,
   GitHubIssue,
+  GitHubIssueEvent,
   GitHubPullRequest,
   GitHubLabel,
   GitHubMilestone,
@@ -38,6 +39,72 @@ export function generateSha(): string {
 
 export function timestamp(): string {
   return new Date().toISOString();
+}
+
+/** Bump a repo's open-issue counter, floored at zero (as the REST route does). */
+export function adjustRepoOpenIssues(gh: GitHubStore, repoId: number, delta: number): void {
+  const repo = gh.repos.get(repoId);
+  if (!repo) return;
+  gh.repos.update(repoId, { open_issues_count: Math.max(0, repo.open_issues_count + delta) });
+}
+
+/** Find a label on a repo, creating it with the REST route's defaults when absent. */
+export function getOrCreateLabel(gh: GitHubStore, repo: GitHubRepo, name: string): GitHubLabel {
+  const existing = gh.labels.findBy("repo_id", repo.id).find((l) => l.name === name);
+  if (existing) return existing;
+  const label = gh.labels.insert({
+    node_id: "",
+    repo_id: repo.id,
+    name,
+    description: null,
+    color: "ededed",
+    default: false,
+  } as Omit<GitHubLabel, "id" | "created_at" | "updated_at">);
+  gh.labels.update(label.id, { node_id: generateNodeId("Label", label.id) });
+  return gh.labels.get(label.id)!;
+}
+
+/** Insert an issue timeline event the way the issue routes do. */
+export function insertIssueEvent(
+  gh: GitHubStore,
+  repo: GitHubRepo,
+  issueNumber: number,
+  event: string,
+  actorId: number,
+  extra?: Partial<
+    Pick<GitHubIssueEvent, "commit_id" | "commit_url" | "label_name" | "assignee_id" | "milestone_title" | "rename">
+  >,
+): GitHubIssueEvent {
+  const row = gh.issueEvents.insert({
+    node_id: "",
+    repo_id: repo.id,
+    issue_number: issueNumber,
+    event,
+    actor_id: actorId,
+    commit_id: null,
+    commit_url: null,
+    label_name: null,
+    assignee_id: null,
+    milestone_title: null,
+    rename: null,
+    ...extra,
+  } as Omit<GitHubIssueEvent, "id" | "created_at" | "updated_at">);
+  gh.issueEvents.update(row.id, { node_id: generateNodeId("IssueEvent", row.id) });
+  return gh.issueEvents.get(row.id)!;
+}
+
+/**
+ * Insert an issue row and attach its node_id — the single implementation shared
+ * by the create route and the seeder, so a seeded issue is structurally the
+ * same row as a filed one.
+ */
+export function insertIssueRow(
+  gh: GitHubStore,
+  fields: Omit<GitHubIssue, "id" | "created_at" | "updated_at" | "node_id">,
+): GitHubIssue {
+  const row = gh.issues.insert({ node_id: "", ...fields } as Omit<GitHubIssue, "id" | "created_at" | "updated_at">);
+  gh.issues.update(row.id, { node_id: generateNodeId("Issue", row.id) });
+  return gh.issues.get(row.id)!;
 }
 
 export function userUrl(baseUrl: string, login: string) {

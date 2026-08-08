@@ -10,6 +10,7 @@ import type {
   SlackScheduledMessage,
   SlackView,
 } from "./entities.js";
+import type { SlackStore } from "./store.js";
 
 export type SlackScopeRequirement = string | string[];
 
@@ -348,6 +349,44 @@ export function parseSlackRichMessageFields(body: Record<string, unknown>): Slac
 
 export function hasSlackMessageContent(text: string, fields: SlackRichMessageFields): boolean {
   return text.length > 0 || (fields.blocks?.length ?? 0) > 0 || (fields.attachments?.length ?? 0) > 0;
+}
+
+/**
+ * Insert a message row with the exact shape `chat.postMessage` produces —
+ * runtime-posted messages and declaratively seeded ones share this single
+ * implementation so the two can never drift apart. Callers pass any extra
+ * message fields (thread_ts, subtype, blocks, …) and they are stored verbatim.
+ */
+export function insertSlackMessage(
+  ss: SlackStore,
+  fields: { ts: string; channel_id: string; user: string; text: string } & Partial<
+    Omit<
+      SlackMessage,
+      | "id"
+      | "created_at"
+      | "updated_at"
+      | "ts"
+      | "channel_id"
+      | "user"
+      | "text"
+      | "type"
+      | "reply_count"
+      | "reply_users"
+    >
+  >,
+): SlackMessage {
+  const { ts, channel_id, user, text, reactions, ...rest } = fields;
+  return ss.messages.insert({
+    ts,
+    channel_id,
+    user,
+    text,
+    type: "message" as const,
+    reply_count: 0,
+    reply_users: [],
+    reactions: reactions ?? [],
+    ...rest,
+  });
 }
 
 export function resetTsCounter(): void {

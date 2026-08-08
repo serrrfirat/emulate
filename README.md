@@ -189,6 +189,9 @@ github:
     - login: octocat
       name: The Octocat
       email: octocat@github.com
+    - login: developer
+      name: A Developer
+      email: developer@example.com
   orgs:
     - login: my-org
       name: My Organization
@@ -196,6 +199,10 @@ github:
     - owner: octocat
       name: hello-world
       language: JavaScript
+      auto_init: true
+    - owner: my-org
+      name: org-repo
+      language: TypeScript
       auto_init: true
   workflows:
     - owner: octocat
@@ -227,6 +234,36 @@ github:
       id: 3001
       name: test-results
 
+  teams:
+    # Org membership is seeded THROUGH teams: GET /orgs/:org/members derives its
+    # answer from team membership, so an org with no teams reports no members.
+    # `maintainer` surfaces as org role `admin`.
+    - org: my-org
+      name: Engineering
+      members:
+        - octocat
+        - login: developer
+          role: maintainer
+      repos: [org-repo]
+  collaborators:
+    # Repo-level access, separate from org membership.
+    - owner: my-org
+      repo: org-repo
+      login: octocat
+      permission: admin
+  issues:
+    # Numbers are allocated as the REST route does, and open_issues_count plus the
+    # `opened` timeline event are maintained, so these match filed issues.
+    - owner: my-org
+      repo: org-repo
+      title: SSO integration blocks the BigCo renewal
+      user: octocat
+      assignees: [developer]
+      labels: [p0, sso]
+    - owner: my-org
+      repo: org-repo
+      title: Dashboard redesign
+      state: closed
 google:
   users:
     - email: testuser@example.com
@@ -253,6 +290,21 @@ google:
       subject: Welcome to the Gmail emulator
       body_text: You can now test Gmail, Calendar, and Drive flows locally.
       label_ids: [INBOX, UNREAD, CATEGORY_UPDATES]
+    - id: msg_access_review
+      user_email: testuser@example.com
+      from: compliance@example.com
+      to: testuser@example.com
+      subject: Q2 access review
+      body_text: The current access matrix is attached.
+      label_ids: [INBOX]
+      attachments:
+        # `content` is inline text, encoded for you. Use `data` for a
+        # pre-encoded base64 payload instead.
+        - filename: access.csv
+          mime_type: text/csv
+          content: |
+            user,role,approved
+            dana,engineer,no
   calendars:
     - id: primary
       user_email: testuser@example.com
@@ -340,6 +392,16 @@ slack:
       topic: General discussion
     - name: random
       topic: Random stuff
+  messages:
+    - channel: general
+      user: developer
+      text: SSO integration is blocking the BigCo deal
+      ts: "1710000000.000001"
+    - channel: general
+      user: developer
+      text: I can pick it up this sprint
+      thread_ts: "1710000000.000001"
+      ts: "1710000000.000002"
   bots:
     - name: my-bot
   oauth_apps:

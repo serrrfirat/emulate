@@ -113,6 +113,16 @@ slack:
     - name: engineering
       topic: Engineering discussions
       is_private: true
+  messages:
+    - channel: general
+      user: developer
+      text: SSO integration is blocking the BigCo deal
+      ts: "1710000000.000001"
+    - channel: general
+      user: developer
+      text: I can pick it up this sprint
+      thread_ts: "1710000000.000001"
+      ts: "1710000000.000002"
   bots:
     - name: my-bot
   oauth_apps:

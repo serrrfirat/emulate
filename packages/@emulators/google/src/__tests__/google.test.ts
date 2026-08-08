@@ -2590,3 +2590,246 @@ describe("Google plugin integration", () => {
     ).toEqual([{ style: { alignment: "CENTER" } }]);
   });
 });
+
+describe("Google seed: message attachments", () => {
+  const CSV = "user,role,approved\ndana,engineer,no\n";
+
+  function seedWith(messages: Parameters<typeof seedFromConfig>[2]["messages"]) {
+    const { app, store } = createTestApp();
+    seedFromConfig(store, base, { messages });
+    return { app, store };
+  }
+
+  function storedAttachments(store: Store, gmailId: string) {
+    return getGoogleStore(store)
+      .attachments.all()
+      .filter((attachment) => attachment.message_gmail_id === gmailId);
+  }
+
+  it("seeds an attachment from inline content and serves it like any other", async () => {
+    const { app, store } = seedWith([
+      {
+        id: "msg_access_review",
+        user_email: "testuser@example.com",
+        from: "Compliance <compliance@example.com>",
+        to: "testuser@example.com",
+        subject: "Q2 access review",
+        body_text: "Attached is the current access matrix.",
+        label_ids: ["INBOX"],
+        attachments: [{ filename: "access.csv", mime_type: "text/csv", content: CSV }],
+      },
+    ]);
+
+    // Stored shape mirrors what parseRawMessage would have produced.
+    const [stored] = storedAttachments(store, "msg_access_review");
+    expect(stored).toMatchObject({
+      filename: "access.csv",
+      mime_type: "text/csv",
+      disposition: "attachment",
+      transfer_encoding: "base64",
+      size: Buffer.byteLength(CSV, "utf8"),
+    });
+    expect(Buffer.from(stored.data, "base64url").toString("utf8")).toBe(CSV);
+
+    // ... and surfaces through the ordinary read path, not a special one.
+    const messageRes = await app.request(`${base}/gmail/v1/users/me/messages/msg_access_review`, {
+      headers: authHeaders(),
+    });
+    const message = (await messageRes.json()) as {
+      payload: {
+        mimeType: string;
+        parts?: Array<{ filename?: string; body?: { attachmentId?: string; size?: number } }>;
+      };
+    };
+    expect(message.payload.mimeType).toBe("multipart/mixed");
+    const part = message.payload.parts?.find((p) => p.filename === "access.csv");
+    expect(part?.body?.size).toBe(Buffer.byteLength(CSV, "utf8"));
+
+    const attachmentRes = await app.request(
+      `${base}/gmail/v1/users/me/messages/msg_access_review/attachments/${part!.body!.attachmentId}`,
+      { headers: authHeaders() },
+    );
+    expect(attachmentRes.status).toBe(200);
+    const fetched = (await attachmentRes.json()) as { data: string };
+    expect(Buffer.from(fetched.data, "base64url").toString("utf8")).toBe(CSV);
+
+    // The strongest signal that it went through the real path: search finds it.
+    const searchRes = await app.request(
+      `${base}/gmail/v1/users/me/messages?q=${encodeURIComponent("has:attachment")}`,
+      {
+        headers: authHeaders(),
+      },
+    );
+    const found = (await searchRes.json()) as { messages: Array<{ id: string }> };
+    expect(found.messages.map((m) => m.id)).toContain("msg_access_review");
+  });
+
+  it("accepts a pre-encoded payload and derives its size", () => {
+    const { store } = seedWith([
+      {
+        id: "msg_preencoded",
+        user_email: "testuser@example.com",
+        subject: "Report",
+        attachments: [
+          {
+            filename: "report.bin",
+            // Standard base64 (not url-safe) to prove normalisation happens.
+            data: Buffer.from("payload-bytes", "utf8").toString("base64"),
+          },
+        ],
+      },
+    ]);
+
+    const [stored] = storedAttachments(store, "msg_preencoded");
+    expect(stored.mime_type).toBe("application/octet-stream");
+    expect(stored.size).toBe(Buffer.byteLength("payload-bytes", "utf8"));
+    expect(Buffer.from(stored.data, "base64url").toString("utf8")).toBe("payload-bytes");
+  });
+
+  it("passes through explicit size, disposition, content_id and transfer_encoding", () => {
+    const { store } = seedWith([
+      {
+        id: "msg_explicit",
+        user_email: "testuser@example.com",
+        subject: "Explicit",
+        attachments: [
+          {
+            filename: "logo.png",
+            mime_type: "image/png",
+            content: "png-bytes",
+            size: 42,
+            disposition: "inline",
+            content_id: "logo@example.com",
+            transfer_encoding: "7bit",
+          },
+        ],
+      },
+    ]);
+
+    const [stored] = storedAttachments(store, "msg_explicit");
+    expect(stored).toMatchObject({
+      filename: "logo.png",
+      mime_type: "image/png",
+      size: 42,
+      disposition: "inline",
+      content_id: "logo@example.com",
+      transfer_encoding: "7bit",
+    });
+    expect(Buffer.from(stored.data, "base64url").toString("utf8")).toBe("png-bytes");
+  });
+
+  it("stores a seeded attachment identically to one parsed from raw MIME", async () => {
+    const { app, store } = seedWith([
+      {
+        id: "msg_seeded",
+        user_email: "testuser@example.com",
+        subject: "Seeded",
+        attachments: [{ filename: "contract.pdf", mime_type: "application/pdf", content: "fake-pdf-data" }],
+      },
+    ]);
+
+    const raw = buildRawMessage({
+      from: "Contracts <contracts@example.com>",
+      to: "testuser@example.com",
+      subject: "Raw",
+      body_text: "body",
+      attachments: [{ filename: "contract.pdf", mime_type: "application/pdf", content: "fake-pdf-data" }],
+    });
+    const importRes = await jsonRequest(app, "/gmail/v1/users/me/messages/import", {
+      method: "POST",
+      body: { raw, labelIds: ["INBOX"] },
+    });
+    const imported = (await importRes.json()) as { id: string };
+
+    // Attachment ids are random by design (as in real Gmail), so compare
+    // everything else — this is the assertion that keeps the two paths honest.
+    const shape = ({ filename, mime_type, disposition, transfer_encoding, data, size }: (typeof seeded)[number]) => ({
+      filename,
+      mime_type,
+      disposition,
+      transfer_encoding,
+      data,
+      size,
+    });
+    const seeded = storedAttachments(store, "msg_seeded");
+    const parsed = storedAttachments(store, imported.id);
+    // Guard against a vacuous pass — two empty arrays compare equal, which would
+    // make this test green while proving nothing.
+    expect(seeded).toHaveLength(1);
+    expect(parsed).toHaveLength(1);
+    expect(seeded.map(shape)).toEqual(parsed.map(shape));
+  });
+
+  it("refuses a message that declares both raw and attachments", () => {
+    expect(() =>
+      seedWith([
+        {
+          id: "msg_conflict",
+          user_email: "testuser@example.com",
+          raw: buildRawMessage({ from: "a@example.com", to: "testuser@example.com", subject: "s", body_text: "b" }),
+          attachments: [{ filename: "a.txt", content: "x" }],
+        },
+      ]),
+    ).toThrow(/declares both "raw" and "attachments"/);
+  });
+
+  it("refuses an attachment with both content and data, or with neither", () => {
+    const baseMsg = {
+      user_email: "testuser@example.com",
+      from: "a@example.com",
+      to: "testuser@example.com",
+      subject: "s",
+    };
+    expect(() =>
+      seedWith([
+        {
+          id: "msg_both",
+          ...baseMsg,
+          attachments: [{ filename: "a.txt", content: "x", data: "eA" }],
+        },
+      ]),
+    ).toThrow(/declares both "content" and "data"/);
+
+    expect(() =>
+      seedWith([
+        {
+          id: "msg_neither",
+          ...baseMsg,
+          attachments: [{ filename: "a.txt" }],
+        },
+      ]),
+    ).toThrow(/has no payload/);
+  });
+
+  it("refuses a message with no content at all, like the API", () => {
+    expect(() => seedWith([{ id: "msg_empty", user_email: "testuser@example.com" }])).toThrow(/is empty/);
+  });
+
+  it("is idempotent across re-seeds", () => {
+    const { store } = seedWith([
+      {
+        id: "msg_reseed",
+        user_email: "testuser@example.com",
+        from: "a@example.com",
+        to: "testuser@example.com",
+        subject: "Once",
+      },
+    ]);
+    seedFromConfig(store, base, {
+      messages: [
+        {
+          id: "msg_reseed",
+          user_email: "testuser@example.com",
+          from: "a@example.com",
+          to: "testuser@example.com",
+          subject: "Once",
+        },
+      ],
+    });
+    expect(
+      getGoogleStore(store)
+        .messages.all()
+        .filter((m) => m.gmail_id === "msg_reseed"),
+    ).toHaveLength(1);
+  });
+});

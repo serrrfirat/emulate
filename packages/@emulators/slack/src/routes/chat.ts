@@ -10,6 +10,7 @@ import {
   generateTs,
   getSlackConversationOpenState,
   hasSlackMessageContent,
+  insertSlackMessage,
   parseSlackBody,
   parseSlackRichMessageFields,
   requireSlackScopes,
@@ -136,17 +137,13 @@ export function chatRoutes(ctx: RouteContext): void {
     const authUserId = getAuthUserId(authUser);
 
     const ts = generateTs();
-    const msg = ss().messages.insert({
+    const msg = insertSlackMessage(ss(), {
       ts,
       channel_id: ch.channel_id,
       user: authUserId,
       text,
-      type: "message" as const,
       thread_ts,
       ...richMessage.fields,
-      reply_count: 0,
-      reply_users: [],
-      reactions: [],
     });
 
     // Update parent thread reply count
@@ -539,16 +536,12 @@ export function chatRoutes(ctx: RouteContext): void {
     const authUserId = getAuthUserId(authUser);
 
     const ts = generateTs();
-    ss().messages.insert({
+    insertSlackMessage(ss(), {
       ts,
       channel_id: ch.channel_id,
       user: authUserId,
       text,
-      type: "message" as const,
       subtype: "me_message",
-      reply_count: 0,
-      reply_users: [],
-      reactions: [],
     });
 
     return slackOk(c, { channel: ch.channel_id, ts });

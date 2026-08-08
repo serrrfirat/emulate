@@ -7,6 +7,7 @@ import {
   findLabelById,
   findLabelByName,
   generateUid,
+  type GoogleAttachmentInput,
 } from "./helpers.js";
 import { createCalendarEventRecord, createCalendarRecord } from "./calendar-helpers.js";
 import { createDriveItemRecord, createDrivePermissionRecord, getDriveItemById } from "./drive-helpers.js";
@@ -72,6 +73,24 @@ export interface GoogleSeedMessage {
   message_id?: string;
   references?: string;
   in_reply_to?: string;
+  attachments?: GoogleSeedAttachment[];
+}
+
+export interface GoogleSeedAttachment {
+  filename: string;
+  mime_type?: string;
+  /**
+   * Inline text content, encoded for you — the common case when seeding, where
+   * the payload is a CSV, log or report you want readable in the seed file.
+   * Mutually exclusive with `data`.
+   */
+  content?: string;
+  /** Pre-encoded base64 or base64url payload. Mutually exclusive with `content`. */
+  data?: string;
+  disposition?: string | null;
+  content_id?: string | null;
+  transfer_encoding?: string | null;
+  size?: number;
 }
 
 export interface GoogleSeedCalendar {
@@ -482,6 +501,24 @@ function seedMessages(store: Store, messages: GoogleSeedMessage[], fallbackEmail
   const gs = getGoogleStore(store);
 
   for (const message of messages) {
+    // A message with no content at all is an authoring error: the API would
+    // never accept it, and clients reading it back get an empty phantom.
+    // (Messages with partial fields are tolerated — the pre-existing seed path
+    // has always built rows for them, and the runtime MIME builder fills gaps.)
+    if (
+      !message.raw &&
+      !message.from &&
+      !message.to &&
+      !message.subject &&
+      !message.body_text &&
+      !message.body_html &&
+      !message.snippet
+    ) {
+      throw new Error(
+        `google seed message ${message.id ?? message.subject ?? "<unnamed>"} is empty — ` +
+          `give it a raw MIME body or at least from/to/subject content.`,
+      );
+    }
     const userEmail = message.user_email ?? fallbackEmail;
     ensureSystemLabels(gs, userEmail);
 
@@ -509,12 +546,51 @@ function seedMessages(store: Store, messages: GoogleSeedMessage[], fallbackEmail
         message_id: message.message_id,
         references: message.references ?? null,
         in_reply_to: message.in_reply_to ?? null,
+        attachments: resolveSeedAttachments(message),
       },
       {
         createMissingCustomLabels: true,
       },
     );
   }
+}
+
+function resolveSeedAttachments(message: GoogleSeedMessage): GoogleAttachmentInput[] | undefined {
+  if (!message.attachments?.length) return undefined;
+
+  // A raw MIME body already carries its own parts, and `createStoredMessage`
+  // rightly lets those win. Declaring both would silently discard these — and a
+  // silently-dropped attachment is far more expensive to debug than a failed seed.
+  if (message.raw) {
+    throw new Error(
+      `google seed message ${message.id ?? message.subject ?? "<unnamed>"} declares both "raw" and "attachments"; ` +
+        `attachments in a raw MIME body are parsed from it, so declare one or the other`,
+    );
+  }
+
+  return message.attachments.map((attachment) => {
+    if (attachment.content !== undefined && attachment.data !== undefined) {
+      throw new Error(
+        `google seed attachment "${attachment.filename}" declares both "content" and "data"; ` +
+          `use "content" for inline text or "data" for a pre-encoded payload`,
+      );
+    }
+    if (attachment.content === undefined && attachment.data === undefined) {
+      throw new Error(
+        `google seed attachment "${attachment.filename}" has no payload; set "content" (inline text) or "data" (base64)`,
+      );
+    }
+
+    return {
+      filename: attachment.filename,
+      mime_type: attachment.mime_type,
+      disposition: attachment.disposition,
+      content_id: attachment.content_id,
+      transfer_encoding: attachment.transfer_encoding,
+      data: attachment.data ?? Buffer.from(attachment.content ?? "", "utf8").toString("base64url"),
+      size: attachment.size,
+    };
+  });
 }
 
 function seedCalendars(store: Store, calendars: GoogleSeedCalendar[], fallbackEmail: string): void {

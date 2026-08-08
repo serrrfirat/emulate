@@ -4,7 +4,15 @@ import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteCo
 import { getGitHubStore } from "./store.js";
 import type { GitHubStore } from "./store.js";
 import type { GitHubAppInstallation } from "./entities.js";
-import { generateNodeId, generateSha } from "./helpers.js";
+import {
+  adjustRepoOpenIssues,
+  generateNodeId,
+  generateSha,
+  getNextIssueNumber,
+  getOrCreateLabel,
+  insertIssueEvent,
+  insertIssueRow,
+} from "./helpers.js";
 import { usersRoutes } from "./routes/users.js";
 import { reposRoutes } from "./routes/repos.js";
 import { issuesRoutes } from "./routes/issues.js";
@@ -134,6 +142,63 @@ export interface GitHubSeedConfig {
       permissions?: Record<string, string>;
       events?: string[];
     }>;
+  }>;
+  /**
+   * Org teams. **This is also how org membership is seeded**, because
+   * `GET /orgs/:org/members` derives its answer from team membership
+   * (`listOrgMembersDeduped`) rather than from a standalone member list — a
+   * `maintainer` surfaces as org role `admin`, a `member` as `member`.
+   *
+   * Without this an org can be seeded with users and still report **zero
+   * members**, which makes any access-review or offboarding scenario
+   * inexpressible.
+   */
+  teams?: Array<{
+    org: string;
+    name: string;
+    slug?: string;
+    description?: string;
+    privacy?: "closed" | "secret";
+    permission?: string;
+    /** Logins, or `{ login, role }` to make someone a maintainer (org admin). */
+    members?: Array<string | { login: string; role?: "member" | "maintainer" }>;
+    /** Repo names granted to the team, `owner/name` or bare `name`. */
+    repos?: string[];
+  }>;
+  /** Repo-level access grants, separate from org membership. */
+  collaborators?: Array<{
+    owner: string;
+    repo: string;
+    login: string;
+    permission?: "pull" | "triage" | "push" | "maintain" | "admin";
+  }>;
+  /**
+   * Issue backlog. Numbers are allocated exactly as the REST route does, and
+   * `repo.open_issues_count` and the `opened` timeline event are maintained, so
+   * a seeded issue is indistinguishable from one filed through the API.
+   */
+  issues?: Array<{
+    owner: string;
+    repo: string;
+    title: string;
+    body?: string;
+    /**
+     * Author login. Defaults to the first seeded real user — deliberately not
+     * the repo owner, since an org-owned repo's owner is an org, not a user,
+     * and never the built-in `ghost`/`admin` placeholder accounts.
+     */
+    user?: string;
+    state?: "open" | "closed";
+    state_reason?: "completed" | "not_planned" | "reopened";
+    assignees?: string[];
+    /** Label names; created on the repo if absent. */
+    labels?: string[];
+    locked?: boolean;
+    /**
+     * Issues are append-only across re-seeds: numbers come from the shared
+     * allocator, so re-running a config with new issues adds them without
+     * disturbing existing ones.
+     */
   }>;
 }
 
@@ -547,6 +612,224 @@ export function seedFromConfig(store: Store, baseUrl: string, config: GitHubSeed
       }
     }
   }
+
+  if (config.teams) {
+    seedTeams(gh, config.teams);
+  }
+
+  if (config.collaborators) {
+    seedCollaborators(gh, config.collaborators);
+  }
+
+  if (config.issues) {
+    seedIssues(gh, config.issues);
+  }
+}
+
+type GitHubSeedTeam = NonNullable<GitHubSeedConfig["teams"]>[number];
+type GitHubSeedCollaborator = NonNullable<GitHubSeedConfig["collaborators"]>[number];
+type GitHubSeedIssue = NonNullable<GitHubSeedConfig["issues"]>[number];
+
+/** Resolve a login to a seeded user, or throw naming the bad reference. */
+function requireUser(gh: GitHubStore, login: string, context: string) {
+  const user = gh.users.findOneBy("login", login);
+  if (!user) {
+    throw new Error(`github seed: ${context} references unknown user "${login}". Seed the user first.`);
+  }
+  return user;
+}
+
+/** Resolve `owner/repo` to a seeded repo, or throw naming the bad reference. */
+function requireRepo(gh: GitHubStore, owner: string, repo: string, context: string) {
+  const full = `${owner}/${repo}`;
+  const found = gh.repos.findOneBy("full_name", full);
+  if (!found) {
+    throw new Error(`github seed: ${context} references unknown repo "${full}". Seed the repo first.`);
+  }
+  return found;
+}
+
+function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
+  teams.forEach((t, index) => {
+    const org = gh.orgs.findOneBy("login", t.org);
+    if (!org) {
+      throw new Error(`github seed: teams[${index}] references unknown org "${t.org}". Seed the org first.`);
+    }
+    const name = t.name.trim();
+    if (!name) {
+      throw new Error(
+        `github seed: teams[${index}] has an empty name — the REST route rejects it with 422 "name is required".`,
+      );
+    }
+    if (t.privacy !== undefined && t.privacy !== "closed" && t.privacy !== "secret") {
+      throw new Error(
+        `github seed: teams[${index}] (${t.name}) has invalid privacy "${t.privacy}" — expected "closed" or "secret".`,
+      );
+    }
+    const slug =
+      t.slug ??
+      (name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") ||
+        "team");
+    const existing = gh.teams.all().find((x) => x.org_id === org.id && x.slug === slug);
+    if (existing && existing.name !== name) {
+      throw new Error(
+        `github seed: teams[${index}] (${t.name}) collides on slug "${slug}" with team ` +
+          `"${existing.name}" in org "${t.org}" — give one of them an explicit \`slug\`.`,
+      );
+    }
+    const row =
+      existing ??
+      gh.teams.insert({
+        node_id: "",
+        name,
+        slug,
+        description: t.description ?? null,
+        privacy: t.privacy ?? "closed",
+        permission: t.permission ?? "pull",
+        org_id: org.id,
+        parent_id: null,
+        members_count: 0,
+        repos_count: 0,
+      });
+    if (!existing) {
+      gh.teams.update(row.id, { node_id: generateNodeId("Team", row.id) });
+    }
+
+    for (const raw of t.members ?? []) {
+      const login = typeof raw === "string" ? raw : raw.login;
+      const role = typeof raw === "string" ? "member" : (raw.role ?? "member");
+      if (role !== "member" && role !== "maintainer") {
+        throw new Error(
+          `github seed: teams[${index}] (${t.name}) has member "${login}" with invalid role "${role}" — ` +
+            `expected "member" or "maintainer".`,
+        );
+      }
+      const user = requireUser(gh, login, `teams[${index}] (${t.name})`);
+      const already = gh.teamMembers.findBy("team_id", row.id).find((m) => m.user_id === user.id);
+      if (already) continue;
+      gh.teamMembers.insert({ team_id: row.id, user_id: user.id, role });
+    }
+
+    for (const repoRef of t.repos ?? []) {
+      const [owner, name] = repoRef.includes("/") ? (repoRef.split("/") as [string, string]) : [t.org, repoRef];
+      const repo = requireRepo(gh, owner, name, `teams[${index}] (${t.name})`);
+      const already = gh.teamRepos.findBy("team_id", row.id).find((r) => r.repo_id === repo.id);
+      if (already) continue;
+      gh.teamRepos.insert({ team_id: row.id, repo_id: repo.id });
+    }
+
+    gh.teams.update(row.id, {
+      members_count: gh.teamMembers.findBy("team_id", row.id).length,
+      repos_count: gh.teamRepos.findBy("team_id", row.id).length,
+    });
+  });
+}
+
+function seedCollaborators(gh: GitHubStore, collaborators: GitHubSeedCollaborator[]): void {
+  const VALID_PERMISSIONS = new Set(["pull", "triage", "push", "maintain", "admin"]);
+  collaborators.forEach((c, index) => {
+    const repo = requireRepo(gh, c.owner, c.repo, `collaborators[${index}]`);
+    const user = requireUser(gh, c.login, `collaborators[${index}]`);
+    const permission = c.permission ?? "push";
+    if (!VALID_PERMISSIONS.has(permission)) {
+      throw new Error(
+        `github seed: collaborators[${index}] (${c.login}) has invalid permission "${permission}" — ` +
+          `expected pull, triage, push, maintain, or admin.`,
+      );
+    }
+    const already = gh.collaborators.findBy("repo_id", repo.id).find((x) => x.user_id === user.id);
+    if (already) {
+      // The config is the source of truth, matching how the REST PUT reconciles
+      // an existing grant.
+      gh.collaborators.update(already.id, { permission });
+      return;
+    }
+    gh.collaborators.insert({
+      repo_id: repo.id,
+      user_id: user.id,
+      permission,
+    });
+  });
+}
+
+function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
+  issues.forEach((iss, index) => {
+    const context = `issues[${index}] (${iss.title})`;
+    const repo = requireRepo(gh, iss.owner, iss.repo, context);
+    // Author defaults to the first seeded real user. Deliberately NOT the repo
+    // owner: an org-owned repo's owner is an org, not a user, so defaulting to it
+    // would make `user` effectively mandatory for every org repo. `ghost` and
+    // `admin` are emulate's own placeholder accounts and are never plausible
+    // authors.
+    const author = iss.user
+      ? requireUser(gh, iss.user, context)
+      : (gh.users.all().find((u) => u.login !== "ghost" && u.login !== "admin") ??
+        (() => {
+          throw new Error(`github seed: ${context} has no \`user\` and no seeded users to default to.`);
+        })());
+
+    const assigneeIds = (iss.assignees ?? []).map((a) => requireUser(gh, a, context).id);
+
+    // Labels are created on the repo when absent, matching how the REST route
+    // treats label names it hasn't seen.
+    const labelIds = (iss.labels ?? []).map((name) => getOrCreateLabel(gh, repo, name).id);
+
+    const state = iss.state ?? "open";
+    if (state !== "open" && state !== "closed") {
+      throw new Error(`github seed: ${context} has invalid state "${state}" — expected "open" or "closed".`);
+    }
+    const closed = state === "closed";
+    if (iss.state_reason !== undefined) {
+      if (!["completed", "not_planned", "reopened"].includes(iss.state_reason)) {
+        throw new Error(
+          `github seed: ${context} has invalid state_reason "${iss.state_reason}" — ` +
+            `expected completed, not_planned, or reopened.`,
+        );
+      }
+      if (!closed) {
+        throw new Error(`github seed: ${context} sets state_reason on an open issue — runtime never produces that.`);
+      }
+    }
+    const title = iss.title.trim();
+    if (!title) {
+      throw new Error(`github seed: ${context} has an empty title — the REST route rejects it too.`);
+    }
+    const row = insertIssueRow(gh, {
+      number: getNextIssueNumber(gh, repo.id),
+      repo_id: repo.id,
+      title,
+      body: iss.body ?? null,
+      state,
+      state_reason: closed ? (iss.state_reason ?? "completed") : null,
+      locked: iss.locked ?? false,
+      active_lock_reason: null,
+      user_id: author.id,
+      assignee_ids: assigneeIds,
+      label_ids: labelIds,
+      milestone_id: null,
+      comments: 0,
+      closed_at: null,
+      closed_by_id: null,
+      is_pull_request: false,
+    });
+
+    // Mirror what the REST route maintains alongside the row, so a seeded issue
+    // is indistinguishable from a filed one: the repo's open count and the
+    // `opened` (plus `closed` for closed issues) timeline events. A closed
+    // issue's closed_at is set to its own created_at — the seed instant — so
+    // the timeline stays ordered (closed_at is never before created_at).
+    if (!closed) {
+      adjustRepoOpenIssues(gh, repo.id, 1);
+    }
+    insertIssueEvent(gh, repo, row.number, "opened", author.id);
+    if (closed) {
+      gh.issues.update(row.id, { closed_at: row.created_at, closed_by_id: author.id });
+      insertIssueEvent(gh, repo, row.number, "closed", author.id);
+    }
+  });
 }
 
 function findInstallationsForRepo(
