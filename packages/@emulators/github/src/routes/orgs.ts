@@ -1,5 +1,6 @@
 import type { RouteContext, AuthUser } from "@emulators/core";
 import { ApiError, parseJsonBody, parsePagination, setLinkHeader, unauthorized, forbidden } from "@emulators/core";
+import { canAccessRepo } from "../route-helpers.js";
 import { getGitHubStore } from "../store.js";
 import type { GitHubStore } from "../store.js";
 import type { GitHubOrg, GitHubRepo, GitHubTeam, GitHubUser } from "../entities.js";
@@ -222,6 +223,78 @@ export function orgsAndTeamsRoutes({ app, store, baseUrl }: RouteContext): void 
     const org = getOrgByLogin(gh, c.req.param("org")!);
     if (!org) throw notFound();
     return c.json(formatOrgFull(org, baseUrl));
+  });
+
+  // GET /orgs/{org}/repos — docs.github.com/rest/repos/repos#list-organization-repositories
+  //
+  // The canonical way to enumerate an org's repositories. Only the POST (create) half of
+  // this path was implemented, so the documented listing call returned 404 and callers
+  // had to fall back on `GET /search/repositories?q=org:...` to discover repos at all.
+  app.get("/orgs/:org/repos", (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFound();
+
+    const typeRaw = (c.req.query("type") ?? "all").toLowerCase();
+    if (!["all", "public", "private", "forks", "sources", "member"].includes(typeRaw)) {
+      throw new ApiError(422, "Invalid type parameter");
+    }
+
+    const sortRaw = (c.req.query("sort") ?? "created").toLowerCase();
+    if (sortRaw !== "created" && sortRaw !== "updated" && sortRaw !== "pushed" && sortRaw !== "full_name") {
+      throw new ApiError(422, "Invalid sort parameter");
+    }
+
+    const direction =
+      (c.req.query("direction")?.toLowerCase() as "asc" | "desc" | undefined) ??
+      (sortRaw === "full_name" ? "asc" : "desc");
+    if (direction !== "asc" && direction !== "desc") {
+      throw new ApiError(422, "Invalid direction parameter");
+    }
+
+    const authUser = c.get("authUser");
+    const owned = gh.repos
+      .findBy("owner_id", org.id)
+      .filter((repo) => repo.owner_type === "Organization")
+      .filter((repo) => {
+        switch (typeRaw) {
+          case "public":
+            return !repo.private;
+          case "private":
+            return repo.private;
+          case "forks":
+            return repo.fork;
+          case "sources":
+            return !repo.fork;
+          default:
+            // "all" and "member" are the full set here; the visibility filter below is
+            // what decides whether this particular caller sees a given repo.
+            return true;
+        }
+      })
+      // A private repo stays invisible to a caller without access — the same rule
+      // `GET /user/repos` and `GET /repos/{owner}/{repo}` already apply.
+      .filter((repo) => canAccessRepo(gh, authUser, repo));
+
+    const sorted = [...owned].sort((a, b) => {
+      let cmp: number;
+      if (sortRaw === "full_name") {
+        cmp = a.full_name.localeCompare(b.full_name);
+      } else if (sortRaw === "pushed") {
+        cmp = (a.pushed_at ?? "").localeCompare(b.pushed_at ?? "");
+      } else if (sortRaw === "updated") {
+        cmp = a.updated_at.localeCompare(b.updated_at);
+      } else {
+        cmp = a.created_at.localeCompare(b.created_at);
+      }
+      return direction === "asc" ? cmp : -cmp;
+    });
+
+    const { page, per_page } = parsePagination(c);
+    const start = (page - 1) * per_page;
+    const items = sorted.slice(start, start + per_page).map((repo) => formatRepo(repo, gh, baseUrl));
+
+    setLinkHeader(c, sorted.length, page, per_page);
+    return c.json(items);
   });
 
   app.patch("/orgs/:org", async (c) => {
