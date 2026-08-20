@@ -1997,6 +1997,60 @@ describe("Google plugin integration", () => {
     expect(drive.files.map((file) => file.id)).toContain(created.spreadsheetId);
   });
 
+  it("appends after a BOUNDED range, which is the standard header-range idiom", async () => {
+    // `values.append` documents its range as a hint used to find the logical table: "values will be
+    // appended to the next row of the table". So `Sheet1!A1:D1` — pointing at a header row — is a
+    // normal call, and real Sheets appends BELOW it rather than refusing.
+    //
+    // This used to 400 with "Unable to parse range". The append target was computed inside the
+    // hint's own bounds, so A1:D1 gave endRow 1, the header filled row 1, and the target became
+    // startRow 2 with endRow 1 — which `valuesFitRange` rejects. The same server accepted that
+    // exact range for `values:batchGet`, so it disagreed with itself as well as with Google.
+    const created = await (
+      await jsonRequest(app, "/v4/spreadsheets", {
+        method: "POST",
+        body: { properties: { title: "Bounded append" } },
+      })
+    ).json();
+
+    const header = await jsonRequest(
+      app,
+      `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:D1?valueInputOption=USER_ENTERED`,
+      { method: "PUT", body: { values: [["Vendor", "Month", "Amount", "Received"]] } },
+    );
+    expect(header.status).toBe(200);
+
+    const appended = await jsonRequest(
+      app,
+      `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:D1:append?valueInputOption=USER_ENTERED`,
+      { method: "POST", body: { values: [["Acme", "2026-06", "100", "yes"]] } },
+    );
+    expect(appended.status).toBe(200);
+
+    // It landed after the header rather than overwriting it.
+    const read = await jsonRequest(app, `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:D5`);
+    const body = await read.json();
+    expect(body.values[0][0]).toBe("Vendor");
+    expect(body.values[1]).toEqual(["Acme", "2026-06", "100", "yes"]);
+
+    // A row WIDER than the hint is still appended — Google grows the grid rather than refusing.
+    const wider = await jsonRequest(
+      app,
+      `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:B1:append?valueInputOption=USER_ENTERED`,
+      { method: "POST", body: { values: [["a", "b", "c", "d", "e"]] } },
+    );
+    expect(wider.status).toBe(200);
+
+    // But a range naming a sheet that does not exist is still rejected, so this did not simply
+    // stop validating.
+    const bogus = await jsonRequest(
+      app,
+      `/v4/spreadsheets/${created.spreadsheetId}/values/NoSuchTab!A1:B1:append?valueInputOption=USER_ENTERED`,
+      { method: "POST", body: { values: [["x"]] } },
+    );
+    expect(bogus.status).toBe(400);
+  });
+
   it("preserves concurrent sheet writes and appends", async () => {
     const createRes = await jsonRequest(app, "/v4/spreadsheets", {
       method: "POST",

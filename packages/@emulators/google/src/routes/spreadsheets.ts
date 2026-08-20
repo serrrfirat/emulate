@@ -142,7 +142,22 @@ export function spreadsheetRoutes({ app, store }: RouteContext): void {
     const tableRange = range.includes(":") ? parsed : { ...parsed, endRow: undefined, endColumn: undefined };
     const existing = readSheetValues(tableRange);
     const appendRow = tableRange.startRow + existing.length;
-    const appendRange = { ...tableRange, startRow: appendRow };
+    // The range is a HINT used to locate the logical table; the append itself lands after that
+    // table and is not confined by the hint's own bounds. Real Sheets documents this ("values will
+    // be appended to the next row of the table") and grows the grid as needed, so
+    // `Invoices!A1:D1:append` — the standard header-range idiom — succeeds there.
+    //
+    // Keeping the bounds made it fail here: A1:D1 gives endRow 1, the header occupies row 1, so the
+    // append target became startRow 2 with endRow 1 and `valuesFitRange` rejected it as
+    // "Unable to parse range". The same server accepts that exact range for `values:batchGet`, so
+    // it was inconsistent with itself as well as with the real API. The grid's own
+    // `row_count`/`column_count` still bound the write.
+    const appendRange = {
+      ...tableRange,
+      startRow: appendRow,
+      endRow: undefined,
+      endColumn: undefined,
+    };
     const values = getValues(body);
     if (!valuesFitRange(appendRange, values)) return invalidRange(c, range);
     const result = writeSheetValues(gs, resolved.spreadsheet, appendRange, values);
