@@ -470,6 +470,55 @@ describe("Google plugin integration", () => {
     expect(listBody.messages.some((entry) => entry.id === imported.id)).toBe(true);
   });
 
+  it("filters messages with newer_than and older_than, and ignores an unusable value", async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const importAt = async (subject: string, ageDays: number) => {
+      const res = await jsonRequest(app, "/gmail/v1/users/me/messages/import", {
+        method: "POST",
+        body: {
+          raw: buildRawMessage({
+            from: "Sender <sender@example.com>",
+            to: "testuser@example.com",
+            subject,
+            body_text: subject,
+            date_header: new Date(Date.now() - ageDays * day).toUTCString(),
+          }),
+          labelIds: ["INBOX"],
+        },
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { id: string }).id;
+    };
+
+    const fresh = await importAt("Fresh enquiry", 1);
+    const stale = await importAt("Stale enquiry", 10);
+
+    const ids = async (query: string) => {
+      const res = await app.request(`${base}/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}`, {
+        headers: authHeaders(),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { messages?: Array<{ id: string }> };
+      return (body.messages ?? []).map((entry) => entry.id);
+    };
+
+    // The point of the whole change: this used to fall through to a full-text predicate,
+    // match nothing, and answer "you have no mail" for an operator real Gmail supports.
+    const newer = await ids("in:inbox newer_than:2d");
+    expect(newer).toContain(fresh);
+    expect(newer).not.toContain(stale);
+
+    const older = await ids("in:inbox older_than:2d");
+    expect(older).toContain(stale);
+    expect(older).not.toContain(fresh);
+
+    // An unusable value must WIDEN the result set, not silently empty it — same contract as
+    // `before:`/`after:`, and the difference between "I cannot apply this" and "nothing exists".
+    const nonsense = await ids("in:inbox newer_than:soon");
+    expect(nonsense).toContain(fresh);
+    expect(nonsense).toContain(stale);
+  });
+
   it("creates, updates, lists, sends, and deletes drafts", async () => {
     const createRaw = buildRawMessage({
       from: "testuser@example.com",

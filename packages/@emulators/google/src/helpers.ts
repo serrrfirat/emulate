@@ -1203,6 +1203,21 @@ function buildQueryPredicates(
     return timestamp != null ? [(message) => Number(message.internal_date) > timestamp] : [];
   }
 
+  // `newer_than:`/`older_than:` are as common in real Gmail queries as `after:`/`before:` —
+  // any agent asked for "recent mail" reaches for them first. Without them the token fell
+  // through to the full-text predicate at the bottom of this function, which is then ANDed
+  // with the rest of the query, so an unsupported operator answered "you have no mail"
+  // instead of "I don't know this operator" — the most misleading of the available answers.
+  if (lower.startsWith("newer_than:")) {
+    const cutoff = parseRelativeDateFilter(cleaned.slice(11));
+    return cutoff != null ? [(message) => Number(message.internal_date) > cutoff] : [];
+  }
+
+  if (lower.startsWith("older_than:")) {
+    const cutoff = parseRelativeDateFilter(cleaned.slice(11));
+    return cutoff != null ? [(message) => Number(message.internal_date) < cutoff] : [];
+  }
+
   if (lower === "has:attachment") {
     return [(message) => hasMessageAttachments(gs, message)];
   }
@@ -1482,6 +1497,27 @@ function parseDateFilter(value: string): number | null {
 
   const parsed = Date.parse(trimmed);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Gmail's relative date filters: `2d`, `3m`, `1y` -> the instant that far in the past.
+ *
+ * Gmail's units are days, months and years (`m` is a MONTH here, not a minute), and it treats
+ * a month as 30 days and a year as 365 for this purpose. An unparseable value yields null and
+ * the caller drops the predicate, which matches how `before:`/`after:` already behave — an
+ * unusable filter should widen the result set, never silently empty it.
+ */
+function parseRelativeDateFilter(value: string): number | null {
+  const match = cleanToken(value)
+    .toLowerCase()
+    .match(/^(\d+)([dmy])$/);
+  if (!match) return null;
+
+  const amount = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(amount)) return null;
+
+  const days = match[2] === "d" ? amount : match[2] === "m" ? amount * 30 : amount * 365;
+  return Date.now() - days * 24 * 60 * 60 * 1000;
 }
 
 function searchableText(message: GoogleMessage): string {
