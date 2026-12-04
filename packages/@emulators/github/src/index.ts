@@ -654,9 +654,16 @@ export const githubPlugin: ServicePlugin = {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
     usersRoutes(ctx);
     reposRoutes(ctx);
+    // BEFORE issuesRoutes, deliberately. Hono matches in registration order, and
+    // `/repos/:owner/:repo/issues/:issue_number` otherwise captures the LITERAL
+    // `comments` segment as an issue number — so the real GitHub endpoint
+    // `GET /repos/{owner}/{repo}/issues/comments` (list repository issue comments)
+    // returned 404. No shadowing the other way: every route in comments.ts requires
+    // a literal `comments` as its second segment, which no numeric issue number can
+    // match.
+    commentsRoutes(ctx);
     issuesRoutes(ctx);
     pullsRoutes(ctx);
-    commentsRoutes(ctx);
     reviewsRoutes(ctx);
     labelsAndMilestonesRoutes(ctx);
     branchesAndGitRoutes(ctx);
